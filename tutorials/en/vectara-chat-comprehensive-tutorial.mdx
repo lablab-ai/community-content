@@ -1,0 +1,182 @@
+---
+title: "Crafting a Comprehensive Tutorial for Vectara Chat"
+description: "In this tutorial I will show you how to build, enhance, test and deploy a grounded conversational chatbot with Vectara Chat and Retrieval Augmented Generation."
+authorUsername: "arthurtavarest-blip"
+---
+
+## Introduction to Vectara Chat
+
+In this tutorial I will show you how to turn your own documents into a chatbot that answers with sources instead of guesses. Vectara is a Retrieval Augmented Generation (RAG) platform: you index your content in a corpus, and at question time Vectara retrieves the most relevant passages and generates a conversational answer grounded in them. That grounding is exactly what you want in a hackathon demo, because judges can see *where* every answer came from.
+
+This time I want to show you the full path: creating a corpus, indexing documents, asking questions with the Chat API, keeping conversation context, and finally testing and deploying the chatbot. If you are new to the platform, start with the [Vectara Beginner App Tutorial](https://lablab.ai/t/vectara-beginner-app-tutorial-showcase-the-creation-of-vectara-app-in-legal-use-case) and then come back here for the conversational layer. For a deeper legal or customer-support scenario, see the [Vectara Advanced App Tutorial](https://lablab.ai/t/vectara-advanced-app-tutorial-showcase-the-creation-of-vectara-app-in-legal-or-customer-support-use-case).
+
+### Why RAG instead of a plain LLM?
+
+A plain large language model answers from its training data, which means it can hallucinate policies, prices or legal clauses that never existed. With RAG, the model only summarizes passages retrieved from *your* corpus, and Vectara returns citations for those passages. For support bots, internal knowledge assistants and legal research tools, citations are not a nice-to-have — they are the product.
+
+### What we will build
+
+We will build a small Python chatbot that:
+
+- indexes a folder of Markdown or text documents into a Vectara corpus,
+- answers questions with citations using the Chat API,
+- remembers the conversation through a chat session id,
+- and exposes a tiny command-line interface you can later wrap in Streamlit or FastAPI.
+
+## Getting Started with Vectara Chat
+
+### Create your account and corpus
+
+Sign up at [Vectara](https://vectara.com/), open the console and create a corpus. A corpus is the searchable collection your chatbot will answer from — think of it as one knowledge base per use case, for example `support-docs` or `legal-contracts`. Note the corpus key shown in the console; you will need it in every API call.
+
+### Get your API key
+
+In the console, create an API key with query and indexing permissions for your corpus. Never hard-code the key in your repository. In this tutorial we read it from an environment variable:
+
+```bash
+export VECTARA_API_KEY="your-api-key"
+export VECTARA_CORPUS_KEY="your-corpus-key"
+pip install requests
+```
+
+### Index your first documents
+
+Vectara accepts files through the upload endpoint and structured documents through the indexing API. For a hackathon, uploading files is the fastest path:
+
+```python
+import os
+import requests
+
+API_KEY = os.environ["VECTARA_API_KEY"]
+CORPUS_KEY = os.environ["VECTARA_CORPUS_KEY"]
+BASE = "https://api.vectara.io/v2"
+
+def upload_file(path: str) -> None:
+    with open(path, "rb") as fh:
+        response = requests.post(
+            f"{BASE}/corpora/{CORPUS_KEY}/upload_file",
+            headers={"x-api-key": API_KEY},
+            files={"file": fh},
+            timeout=120,
+        )
+    response.raise_for_status()
+    print(f"Indexed {path}")
+
+for name in os.listdir("docs"):
+    if name.endswith((".md", ".txt", ".pdf")):
+        upload_file(os.path.join("docs", name))
+```
+
+Give indexing a few seconds to finish, then check the corpus in the console: you should see your documents listed with their sections. Good input documents make good chatbots, so prefer clean headings and short paragraphs over scanned PDFs whenever you can.
+
+## Building a Chatbot with Vectara
+
+### Ask a question with citations
+
+The Chat API takes a query, the corpus to search, and generation settings. The response contains the generated answer plus the retrieved passages you can show as sources:
+
+```python
+def ask(question: str, chat_id: str | None = None) -> dict:
+    payload = {
+        "query": question,
+        "search": {
+            "corpora": [{"corpus_key": CORPUS_KEY}],
+            "limit": 5,
+        },
+        "generation": {
+            "generation_preset_name": "vectara-summary-ext-v24.05-med-omni",
+            "max_used_search_results": 5,
+            "response_language": "eng",
+            "enable_factual_consistency_score": True,
+        },
+        "chat": {"store": True},
+    }
+    if chat_id:
+        payload["chat"]["chat_id"] = chat_id
+
+    response = requests.post(
+        f"{BASE}/chats",
+        headers={"x-api-key": API_KEY, "Content-Type": "application/json"},
+        json=payload,
+        timeout=60,
+    )
+    response.raise_for_status()
+    return response.json()
+```
+
+### Keep the conversation going
+
+Notice the `chat` block: when `store` is true, Vectara keeps the conversation and returns a `chat_id`. Pass that id back on the next question and follow-ups like "and what about the second one?" suddenly make sense, because the platform rewrites the question using the conversation history before searching.
+
+```python
+def main() -> None:
+    chat_id = None
+    print("Vectara Chat — type 'exit' to quit")
+    while True:
+        question = input("You: ").strip()
+        if question.lower() in {"exit", "quit"}:
+            break
+        result = ask(question, chat_id)
+        chat_id = result.get("chat_id", chat_id)
+        print("\nBot:", result["answer"])
+        for i, source in enumerate(result.get("search_results", []), 1):
+            print(f"  [{i}] {source['text'][:120]}...")
+        print()
+
+if __name__ == "__main__":
+    main()
+```
+
+Run it with `python chatbot.py`, ask something your documents can answer, and then ask a follow-up that only makes sense with context. That second answer is the moment Vectara Chat earns its name.
+
+## Enhancing Chatbot Intelligence
+
+### Tune retrieval before you tune prompts
+
+Most "the bot answered badly" problems are retrieval problems. Before touching generation settings, check the returned `search_results`: if the right passage is not there, no prompt will save you. Improve retrieval by splitting long documents into focused sections, adding descriptive titles and metadata, and raising `limit` when answers need several passages.
+
+### Use metadata filters
+
+When you index documents, attach metadata such as `department`, `language` or `version`. At query time you can filter the corpus so a support bot never answers from outdated policy versions. This is a small step with an outsized effect on trust during a demo.
+
+### Watch the factual consistency score
+
+We enabled `enable_factual_consistency_score` in the generation settings. The score estimates how well the generated answer is supported by the retrieved passages. In production, log low-scoring answers and review them; in a hackathon, showing the score in your UI is a great way to signal that you care about hallucinations.
+
+### Say "I don't know" gracefully
+
+If the search results are empty or weak, answer honestly instead of improvising:
+
+```python
+if not result.get("search_results"):
+    print("Bot: I could not find that in the knowledge base yet.")
+```
+
+Users forgive a bot that admits a gap. They do not forgive a confident wrong answer with a fake citation.
+
+## Deploying and Testing Chatbots
+
+### Test with real questions
+
+Build a small test set of 15–20 questions your users will actually ask, including a few the corpus cannot answer. For each one, check three things: the answer is correct, the citations support it, and follow-up questions keep context. Re-run the set after every corpus or settings change — treat it like a regression suite for your chatbot.
+
+### Wrap it in a web UI
+
+The command-line bot is enough to validate the idea, but judges love a screen. Because `ask()` already returns a plain dictionary, wrapping it takes minutes: a Streamlit `st.chat_input` loop, or a FastAPI endpoint that your frontend calls. Keep the API key on the server side, never in browser code.
+
+### Deploy safely
+
+Deploy the backend anywhere that supports environment variables — a small cloud VM, a container platform, or a serverless function. Set `VECTARA_API_KEY` and `VECTARA_CORPUS_KEY` as secrets, add basic rate limiting, and log questions with their factual consistency scores so you can improve the corpus after launch.
+
+## Conclusion
+
+In this tutorial I showed you how to build a grounded chatbot with Vectara Chat: create a corpus, index your documents, ask questions with citations, keep conversation context with chat sessions, and test before deploying. The pattern generalizes to almost any hackathon idea that starts with "what if users could just ask our documents?"
+
+### Tips for hackathon participants
+
+- **Pick a corpus with a story.** Legal contracts, support tickets, product manuals and course material all demo beautifully because citations are visible value. The [Vectara Beginner App Tutorial](https://lablab.ai/t/vectara-beginner-app-tutorial-showcase-the-creation-of-vectara-app-in-legal-use-case) is a good model for a legal use case.
+- **Show your sources in the UI.** A collapsible "Sources" panel turns a generic chat demo into a trustworthy product in one move.
+- **Prepare three killer questions.** Rehearse questions that need context, comparison across documents, and an honest "I don't know".
+- **Go deeper when ready.** The [Vectara Advanced App Tutorial](https://lablab.ai/t/vectara-advanced-app-tutorial-showcase-the-creation-of-vectara-app-in-legal-or-customer-support-use-case) extends this foundation to legal and customer-support scenarios.
+
+Now it is your turn: index something you care about, ask it hard questions, and ship the chatbot your users actually trust.
